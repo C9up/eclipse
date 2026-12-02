@@ -23,7 +23,11 @@
  *   Redis stores do;
  * - lapsed rows are deleted as locks are taken (at most once a minute), so a
  *   workload that locks per job id does not grow the table forever, and a key
- *   longer than the column is stored as its SHA-256 instead of failing.
+ *   longer than the column is stored as its SHA-256 instead of failing;
+ * - a statement the server picks as a deadlock victim is run again (up to 8
+ *   tries): MySQL replicas taking over one lapsed lease at once deadlock on
+ *   it, and the victim would otherwise fail with `E_LOCK_STORAGE_ERROR`
+ *   instead of being told whether it got the lock.
  */
 
 import { createHash } from "node:crypto";
@@ -114,6 +118,22 @@ const TABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?$/;
 const MAX_KEY_LENGTH = 255;
 
 const DEFAULT_SWEEP_INTERVAL_MS = 60_000;
+
+/** How many times an operation is tried when the server keeps picking it as a deadlock victim. */
+const DEADLOCK_ATTEMPTS = 8;
+
+/** The upper bound of the pause before the next try, per try already made. */
+const DEADLOCK_JITTER_MS = 5;
+
+/**
+ * Whether the server rolled the statement back to break a deadlock (or a
+ * serialization conflict). The drivers only hand back a message: MySQL's
+ * carries `1213 (40001)`, PostgreSQL's reads `deadlock detected` (SQLSTATE
+ * `40P01`) or names `40001`.
+ */
+function isDeadlock(cause: unknown): boolean {
+	return /deadlock|\b40001\b|\b40P01\b|\b1213\b/i.test(reasonOf(cause));
+}
 
 /**
  * Refuse a table name that is not one, where it is configured.
@@ -276,6 +296,15 @@ export class DatabaseStore implements LockStore {
 	/**
 	 * Every statement goes through here so a store failure is reported as one
 	 * (`E_LOCK_STORAGE_ERROR`); an eclipse error keeps its own code.
+	 *
+	 * An operation the server chose as a deadlock victim is run again. Replicas
+	 * racing for one key are exactly what this store serves, and InnoDB answers
+	 * that race with deadlocks: on MySQL 8, six connections taking over one
+	 * lapsed lease at once (delete the lapsed row, then insert) deadlock within
+	 * a few rounds. The victim's statement was rolled back whole, and every
+	 * operation here is a read, or a write that only lands on the state it
+	 * checks for, so running it again is the answer the server asks for — not
+	 * a lock refused with a storage error while nobody holds the key.
 	 */
 	async #issue<T>(
 		operation: string,
@@ -283,7 +312,18 @@ export class DatabaseStore implements LockStore {
 	): Promise<T> {
 		try {
 			const { db, dialect } = await this.#db();
-			return await run(db, dialect, this.#names(dialect));
+			const names = this.#names(dialect);
+			for (let attempt = 1; ; attempt++) {
+				try {
+					return await run(db, dialect, names);
+				} catch (cause) {
+					if (attempt >= DEADLOCK_ATTEMPTS || !isDeadlock(cause)) throw cause;
+					// A little jitter, so the same victims do not meet again at once.
+					await new Promise((resolve) =>
+						setTimeout(resolve, Math.random() * DEADLOCK_JITTER_MS * attempt),
+					);
+				}
+			}
 		} catch (cause) {
 			if (isEclipseError(cause)) throw cause;
 			throw new E_LOCK_STORAGE_ERROR([reasonOf(cause)], {

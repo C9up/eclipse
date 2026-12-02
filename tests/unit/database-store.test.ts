@@ -4,8 +4,9 @@
  * The behaviour is exercised against a real SQLite engine (`node:sqlite`)
  * behind the structural client shape the store takes — the shape atlas' `db`
  * has — so its SQL runs for real without eclipse depending on atlas. Two
- * connections on one file stand for two replicas. PostgreSQL and MySQL are
- * covered by the statements they are sent: no server runs in this suite.
+ * connections on one file stand for two replicas. Here PostgreSQL and MySQL
+ * are covered by the statements they are sent; tests/integration runs the
+ * same contract against real servers.
  */
 
 import { mkdtempSync, rmSync } from "node:fs";
@@ -350,6 +351,52 @@ describe("DatabaseStore statements — MySQL", () => {
 		await expect(
 			new DatabaseStore(client).save("k", "b", 1_000),
 		).rejects.toBeInstanceOf(E_LOCK_STORAGE_ERROR);
+	});
+
+	it("runs a statement the server picked as a deadlock victim again", async () => {
+		// What six MySQL replicas taking over one lapsed lease ran into.
+		let victims = 2;
+		const { client, sent } = scripted("mysql", (sql) => {
+			if (sql.startsWith("DELETE") && victims > 0) {
+				victims -= 1;
+				return new Error(
+					"Query failed: error returned from database: 1213 (40001): Deadlock found when trying to get lock; try restarting transaction",
+				);
+			}
+			return [];
+		});
+		expect(await new DatabaseStore(client).save("k", "a", 1_000)).toBe(true);
+		expect(sent.map((s) => s.sql.split(" ")[0])).toEqual([
+			"DELETE",
+			"DELETE",
+			"DELETE",
+			"INSERT",
+		]);
+		// PostgreSQL names it by its SQLSTATE.
+		let once = true;
+		const pg = scripted("pg", () => {
+			if (!once) return [{ k: "k" }];
+			once = false;
+			return new Error("40P01: deadlock detected");
+		});
+		expect(await new DatabaseStore(pg.client).save("k", "a", 1_000)).toBe(true);
+		expect(pg.sent).toHaveLength(2);
+	});
+
+	it("gives up on a deadlock that keeps coming back, and never retries anything else", async () => {
+		const deadlocked = scripted(
+			"mysql",
+			() => new Error("1213 (40001): Deadlock found when trying to get lock"),
+		);
+		await expect(
+			new DatabaseStore(deadlocked.client).save("k", "a", 1_000),
+		).rejects.toBeInstanceOf(E_LOCK_STORAGE_ERROR);
+		expect(deadlocked.sent).toHaveLength(8);
+		const broken = scripted("mysql", () => new Error("connection reset"));
+		await expect(
+			new DatabaseStore(broken.client).save("k", "a", 1_000),
+		).rejects.toBeInstanceOf(E_LOCK_STORAGE_ERROR);
+		expect(broken.sent).toHaveLength(1);
 	});
 
 	it("checks the owner before a release, and deletes with the owner in the predicate", async () => {

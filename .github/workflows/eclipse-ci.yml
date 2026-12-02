@@ -30,6 +30,35 @@ jobs:
   build-and-test:
     name: Build & test
     runs-on: ubuntu-latest
+    # The SQL lock store runs against real servers here: its PostgreSQL and
+    # MySQL statements, their placeholders and the race between replicas
+    # (tests/integration). That suite refuses to run on CI without them.
+    services:
+      postgres:
+        image: postgres:16@sha256:3950ad7c3148ca2175ef1b6c36c9efbf78957ae8fbe8b3a5d7c35af50500382f
+        env:
+          POSTGRES_PASSWORD: eclipse_test
+          POSTGRES_DB: eclipse_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      mysql:
+        image: mysql:8@sha256:a81d043930e51745522bd5c430961cf8286f0a23f0a9a2a6e0108f7ea71b0902
+        env:
+          MYSQL_ROOT_PASSWORD: eclipse_test
+          MYSQL_DATABASE: eclipse_test
+        ports: ['3306:3306']
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      ECLIPSE_TEST_PG_URL: postgres://postgres:eclipse_test@localhost:5432/eclipse_test
+      ECLIPSE_TEST_MYSQL_URL: mysql://root:eclipse_test@localhost:3306/eclipse_test
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
