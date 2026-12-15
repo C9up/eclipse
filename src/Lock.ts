@@ -198,6 +198,13 @@ export class Lock {
 
 		for (let attempt = 1; attempt <= maxAttempts; attempt++) {
 			const now = Date.now();
+			// A retry never starts past the deadline. A sleep clipped to the time
+			// left can still wake late (a busy event loop, a stalled process),
+			// and an attempt then would take a lease the caller had stopped
+			// waiting for. The first attempt always runs, `timeout: 0` included.
+			if (attempt > 1 && timeout !== undefined && now - start > timeout) {
+				return false;
+			}
 			if (await this.#store.save(this.#key, this.#owner, this.#ttl)) {
 				this.#expirationTime = this.#ttl === null ? null : now + this.#ttl;
 				return true;
@@ -211,7 +218,9 @@ export class Lock {
 			// sleep is clipped to what is left, which is what a caller passing a
 			// timeout asked for. `timeout` is compared against `undefined` rather
 			// than for truthiness, so `timeout: 0` means "do not wait" instead of
-			// "wait forever".
+			// "wait forever". Upstream also makes the attempt after its sleep
+			// whatever the clock says; here a retry past the deadline is not
+			// started (checked at the top of the loop).
 			if (timeout !== undefined) {
 				const remaining = timeout - (Date.now() - start);
 				if (remaining <= 0) return false;

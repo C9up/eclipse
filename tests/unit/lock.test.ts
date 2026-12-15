@@ -236,6 +236,58 @@ describe("Lock", () => {
 		}
 	});
 
+	it("does not start a retry once the timeout has passed", async () => {
+		// The sleep is clipped to the time left, but it can still wake late:
+		// a retry made then took a lease the caller had stopped waiting for.
+		vi.useFakeTimers();
+		try {
+			const store = new MemoryStore();
+			const holder = new Lock("k", store, config());
+			await holder.acquireImmediately();
+			const waiter = new Lock("k", store, config());
+			let result: boolean | undefined;
+			const acquiring = waiter
+				.acquire({ retry: { delay: 200, timeout: 40 } })
+				.then((acquired) => {
+					result = acquired;
+				});
+			await holder.release();
+			// The process stalls: the clock jumps 50ms before the 40ms sleep
+			// gets to run, so the retry wakes at 90ms, past its deadline.
+			vi.setSystemTime(Date.now() + 50);
+			await vi.advanceTimersByTimeAsync(40);
+			await acquiring;
+
+			expect(result).toBe(false);
+			expect(await store.exists("k")).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("still retries at the deadline itself", async () => {
+		vi.useFakeTimers();
+		try {
+			const store = new MemoryStore();
+			const holder = new Lock("k", store, config());
+			await holder.acquireImmediately();
+			const waiter = new Lock("k", store, config());
+			let result: boolean | undefined;
+			const acquiring = waiter
+				.acquire({ retry: { delay: 200, timeout: 40 } })
+				.then((acquired) => {
+					result = acquired;
+				});
+			await holder.release();
+			await vi.advanceTimersByTimeAsync(40);
+			await acquiring;
+
+			expect(result).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("treats timeout: 0 as 'do not wait', not 'wait forever'", async () => {
 		const store = new MemoryStore();
 		await new Lock("k", store, config()).acquireImmediately();
